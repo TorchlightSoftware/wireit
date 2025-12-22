@@ -131,7 +131,7 @@ export interface ServiceScriptConfig
   /**
    * Scripts that depend on this service.
    */
-  serviceConsumers: Array<ServiceScriptConfig | StandardScriptConfig>;
+  serviceConsumers: Array<ScriptConfig>;
 }
 
 /**
@@ -148,6 +148,12 @@ interface BaseScriptConfig extends ScriptReference {
    * during execution.
    */
   dependencies: Array<Dependency>;
+
+  /**
+   * Scripts that run sequentially after dependencies complete.
+   * Each item waits for the previous to finish before starting.
+   */
+  sequence: Array<Dependency>;
 
   /**
    * The services that need to be started before we can run.

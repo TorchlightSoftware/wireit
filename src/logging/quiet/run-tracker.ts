@@ -663,6 +663,14 @@ export class QuietRunLogger implements Disposable {
         seen.add(key);
         toVisit.push(dependency.config);
       }
+      for (const seqItem of script.sequence.values()) {
+        const key = scriptReferenceToString(seqItem.config);
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        toVisit.push(seqItem.config);
+      }
     }
     return {
       rootScript: scriptReferenceToString(rootScript),

@@ -344,6 +344,11 @@ function findAllScripts(root: ScriptConfig): Set<ScriptConfig> {
         stack.push(dep.config);
       }
     }
+    for (const seqItem of next.sequence) {
+      if (!visited.has(seqItem.config)) {
+        stack.push(seqItem.config);
+      }
+    }
   }
   return visited;
 }

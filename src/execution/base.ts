@@ -48,6 +48,14 @@ export abstract class BaseExecution<T extends ScriptConfig> {
   protected readonly _executor: Executor;
   protected readonly _logger: Logger;
   #fingerprint?: Promise<ExecutionResult>;
+  protected readonly _servicesNotNeeded = new Deferred<void>();
+
+  /**
+   * Resolves when this script no longer needs any of its service dependencies
+   * to be running. This could happen because it finished, failed, or never
+   * needed to run at all.
+   */
+  readonly servicesNotNeeded = this._servicesNotNeeded.promise;
 
   constructor(config: T, executor: Executor, logger: Logger) {
     executionConstructorHook?.(this);
@@ -101,6 +109,18 @@ export abstract class BaseExecution<T extends ScriptConfig> {
     if (errors.size > 0) {
       return {ok: false, error: [...errors]};
     }
+
+    // Execute sequence items one at a time after dependencies complete
+    if (this._config.sequence) {
+      for (const item of this._config.sequence) {
+        const seqResult = await this._executor.getExecution(item.config).execute();
+        if (!seqResult.ok) {
+          return {ok: false, error: seqResult.error};
+        }
+        results.push([item, seqResult.value]);
+      }
+    }
+
     return {ok: true, value: results};
   }
 }
@@ -113,15 +133,6 @@ export abstract class BaseExecutionWithCommand<
     command: Exclude<ScriptConfig['command'], undefined>;
   },
 > extends BaseExecution<T> {
-  protected readonly _servicesNotNeeded = new Deferred<void>();
-
-  /**
-   * Resolves when this script no longer needs any of its service dependencies
-   * to be running. This could happen because it finished, failed, or never
-   * needed to run at all.
-   */
-  readonly servicesNotNeeded = this._servicesNotNeeded.promise;
-
   /**
    * Resolves when any of the services this script depends on have terminated
    * (see {@link ServiceScriptExecution.terminated} for exact definiton).

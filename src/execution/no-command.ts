@@ -15,25 +15,29 @@ import type {NoCommandScriptConfig} from '../config.js';
  */
 export class NoCommandScriptExecution extends BaseExecution<NoCommandScriptConfig> {
   protected override async _execute(): Promise<ExecutionResult> {
-    const dependencyFingerprints = await this._executeDependencies();
-    if (!dependencyFingerprints.ok) {
-      return dependencyFingerprints;
+    try {
+      const dependencyFingerprints = await this._executeDependencies();
+      if (!dependencyFingerprints.ok) {
+        return dependencyFingerprints;
+      }
+      const fingerprint = await Fingerprint.compute(
+        this._config,
+        dependencyFingerprints.value,
+      );
+      if (!fingerprint.ok) {
+        return {
+          ok: false,
+          error: [fingerprint.error],
+        };
+      }
+      this._logger.log({
+        script: this._config,
+        type: 'success',
+        reason: 'no-command',
+      });
+      return {ok: true, value: fingerprint.value};
+    } finally {
+      this._servicesNotNeeded.resolve();
     }
-    const fingerprint = await Fingerprint.compute(
-      this._config,
-      dependencyFingerprints.value,
-    );
-    if (!fingerprint.ok) {
-      return {
-        ok: false,
-        error: [fingerprint.error],
-      };
-    }
-    this._logger.log({
-      script: this._config,
-      type: 'success',
-      reason: 'no-command',
-    });
-    return {ok: true, value: fingerprint.value};
   }
 }

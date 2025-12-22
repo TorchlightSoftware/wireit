@@ -65,10 +65,11 @@ export type UnvalidatedConfig = ScriptReference &
  */
 export type LocallyValidScriptConfig = Omit<
   ScriptConfig,
-  'state' | 'dependencies'
+  'state' | 'dependencies' | 'sequence'
 > & {
   state: 'locally-valid';
   dependencies: Array<Dependency<PotentiallyValidScriptConfig>>;
+  sequence: Array<Dependency<PotentiallyValidScriptConfig>>;
 };
 
 /**
@@ -81,10 +82,11 @@ export type LocallyValidScriptConfig = Omit<
  */
 export type InvalidScriptConfig = Omit<
   ScriptConfig,
-  'state' | 'dependencies'
+  'state' | 'dependencies' | 'sequence'
 > & {
   state: 'invalid';
   dependencies: Array<Dependency<PotentiallyValidScriptConfig>>;
+  sequence: Array<Dependency<PotentiallyValidScriptConfig>>;
   // This should also be pushed into the `dependencies` field, but this way
   // we can be sure it's here.
   dependencyFailure: Failure;
@@ -488,6 +490,7 @@ export class Analyzer {
       command: scriptCommand,
       extraArgs: undefined,
       dependencies: [],
+      sequence: [],
       files: undefined,
       output: undefined,
       clean: false,
@@ -550,6 +553,8 @@ export class Analyzer {
     const {dependencies, encounteredError: dependenciesErrored} =
       this.#processDependencies(placeholder, packageJson, syntaxInfo);
 
+    const {sequence} = this.#processSequence(placeholder, packageJson, syntaxInfo);
+
     let command: JsonAstNode<string> | undefined;
     let commandError = false;
     const commandAst = findNodeAtLocation(wireitConfig, ['command']) as
@@ -581,6 +586,7 @@ export class Analyzer {
     if (
       dependencies.length === 0 &&
       !dependenciesErrored &&
+      sequence.length === 0 &&
       command === undefined &&
       !commandError &&
       (files === undefined || files.values.length === 0)
@@ -591,7 +597,7 @@ export class Analyzer {
         script: placeholder,
         diagnostic: {
           severity: 'error',
-          message: `A wireit config must set at least one of "command", "dependencies", or "files". Otherwise there is nothing for wireit to do.`,
+          message: `A wireit config must set at least one of "command", "dependencies", "sequence", or "files". Otherwise there is nothing for wireit to do.`,
           location: {
             file: packageJson.jsonFile,
             range: {
@@ -643,6 +649,7 @@ export class Analyzer {
       command,
       extraArgs: undefined,
       dependencies,
+      sequence,
       files,
       output,
       clean,
@@ -903,6 +910,85 @@ export class Analyzer {
       }
     }
     return {dependencies, encounteredError};
+  }
+
+  #processSequence(
+    placeholder: UnvalidatedConfig,
+    packageJson: PackageJson,
+    scriptInfo: ScriptSyntaxInfo,
+  ): {
+    sequence: Array<Dependency<PotentiallyValidScriptConfig>>;
+    encounteredError: boolean;
+  } {
+    const sequence: Array<Dependency<PotentiallyValidScriptConfig>> = [];
+    const sequenceAst =
+      scriptInfo.wireitConfigNode &&
+      findNodeAtLocation(scriptInfo.wireitConfigNode, ['sequence']);
+    let encounteredError = false;
+    if (sequenceAst === undefined) {
+      return {sequence, encounteredError};
+    }
+    const result = failUnlessArray(sequenceAst, packageJson.jsonFile);
+    if (!result.ok) {
+      encounteredError = true;
+      placeholder.failures.push(result.error);
+      return {sequence, encounteredError};
+    }
+    const children = sequenceAst.children ?? [];
+    for (const child of children) {
+      if (child.type !== 'string') {
+        encounteredError = true;
+        placeholder.failures.push({
+          type: 'failure',
+          reason: 'invalid-config-syntax',
+          script: {packageDir: pathlib.dirname(packageJson.jsonFile.path)},
+          diagnostic: {
+            severity: 'error',
+            message: `Sequence items must be strings, but was ${child.type}.`,
+            location: {
+              file: packageJson.jsonFile,
+              range: {
+                offset: child.offset,
+                length: child.length,
+              },
+            },
+          },
+        });
+        continue;
+      }
+      const specifierResult = failUnlessNonBlankString(child, packageJson.jsonFile);
+      if (!specifierResult.ok) {
+        encounteredError = true;
+        placeholder.failures.push(specifierResult.error);
+        continue;
+      }
+      const unresolved = specifierResult.value;
+      const resolveResult = this.#resolveDependency(
+        unresolved,
+        placeholder,
+        packageJson.jsonFile,
+      );
+      if (!resolveResult.ok) {
+        encounteredError = true;
+        placeholder.failures.push(resolveResult.error);
+        continue;
+      }
+      for (const resolved of resolveResult.value) {
+        const placeHolderInfo = this.#getPlaceholder(resolved);
+        sequence.push({
+          specifier: unresolved,
+          config: placeHolderInfo.placeholder,
+          cascade: true,
+        });
+        this.#ongoingWorkPromises.push(
+          (async () => {
+            await placeHolderInfo.upgradeComplete;
+            return undefined;
+          })(),
+        );
+      }
+    }
+    return {sequence, encounteredError};
   }
 
   #processAllowUsuallyExcludedPaths(
@@ -1558,7 +1644,8 @@ export class Analyzer {
       };
       return {ok: false, error: this.#markAsInvalid(config, failure)};
     }
-    if (config.dependencies.length > 0) {
+    const allDeps = [...config.dependencies, ...config.sequence];
+    if (allDeps.length > 0) {
       // Sorting means that if the user re-orders the same set of dependencies,
       // the trail we take in this walk remains the same, so any cycle error
       // message we might throw will have the same trail, too. This also helps
@@ -1571,7 +1658,7 @@ export class Analyzer {
         return a.config.name.localeCompare(b.config.name);
       });
       trail.add(trailKey);
-      for (const dependency of config.dependencies) {
+      for (const dependency of allDeps) {
         if (dependency.config.state === 'unvalidated') {
           dependencyStillUnvalidated = dependency.config;
           continue;
@@ -1636,6 +1723,7 @@ export class Analyzer {
         state: 'valid',
         extraArgs: undefined,
         dependencies: config.dependencies as Array<Dependency<ScriptConfig>>,
+        sequence: config.sequence as Array<Dependency<ScriptConfig>>,
         // Unfortunately TypeScript doesn't narrow the ...config spread, so we
         // have to assign explicitly.
         command: config.command,
@@ -1648,6 +1736,7 @@ export class Analyzer {
         state: 'valid',
         extraArgs: undefined,
         dependencies: config.dependencies as Array<Dependency<ScriptConfig>>,
+        sequence: config.sequence as Array<Dependency<ScriptConfig>>,
         // Unfortunately TypeScript doesn't narrow the ...config spread, so we
         // have to assign explicitly.
         service: config.service,
@@ -1655,14 +1744,15 @@ export class Analyzer {
     }
 
     // Propagate reverse service dependencies.
-    if (validConfig.command) {
-      for (const dependency of validConfig.dependencies) {
-        if (dependency.config.service !== undefined) {
-          dependency.config.serviceConsumers.push(validConfig);
-        } else if (dependency.config.command === undefined) {
-          for (const service of dependency.config.services) {
-            service.serviceConsumers.push(validConfig);
-          }
+    // Both command scripts and no-command scripts can be service consumers.
+    // No-command scripts need to be tracked so services stay alive while
+    // they execute their dependencies and sequences.
+    for (const dependency of validConfig.dependencies) {
+      if (dependency.config.service !== undefined) {
+        dependency.config.serviceConsumers.push(validConfig);
+      } else if (dependency.config.command === undefined) {
+        for (const service of dependency.config.services) {
+          service.serviceConsumers.push(validConfig);
         }
       }
     }

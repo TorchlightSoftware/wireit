@@ -398,6 +398,9 @@ export class Watcher {
       for (const dep of script.dependencies) {
         visit(dep.config);
       }
+      for (const seqItem of script.sequence) {
+        visit(seqItem.config);
+      }
     };
     visit(root);
 

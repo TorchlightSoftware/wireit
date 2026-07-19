@@ -1,6 +1,6 @@
 {
   "name": "@tlsft/wireit",
-  "version": "0.14.12-tl.1",
+  "version": "0.14.12-tl.2",
   "description": "Upgrade your npm scripts to make them smarter and more efficient",
   "author": "Google LLC",
   "license": "Apache-2.0",

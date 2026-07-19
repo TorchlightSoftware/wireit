@@ -39,6 +39,21 @@ const PATH_ENV_SUFFIX = (() => {
   return entries.slice(endOfNodeModuleBins).join(pathlib.delimiter);
 })();
 
+/**
+ * How long (ms) to wait after sending SIGINT before escalating to SIGKILL.
+ *
+ * Teardown sends a graceful SIGINT (see {@link ScriptChildProcess.kill}), but
+ * some children trap or ignore it — `wrangler dev` and its `workerd` child are
+ * the motivating case — leaving Wireit blocked forever on the `completed`
+ * promise (a hung `npm run test:ci` that even ignores Ctrl-C). After this grace
+ * period we SIGKILL the process group so teardown is always bounded. Override
+ * with WIREIT_SERVICE_KILL_GRACE_MS (0 = escalate immediately).
+ */
+const KILL_GRACE_PERIOD_MS = (() => {
+  const parsed = Number(process.env['WIREIT_SERVICE_KILL_GRACE_MS']);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 3000;
+})();
+
 export type ScriptChildProcessState =
   | 'starting'
   | 'started'
@@ -56,6 +71,12 @@ export class ScriptChildProcess {
     Result<void, SpawnError | ExitSignal | ExitNonZero | Killed>
   >();
   #state: ScriptChildProcessState = 'starting';
+
+  /**
+   * Pending SIGINT→SIGKILL escalation timer, set while in the "killing" state
+   * and cleared once the child actually closes. See {@link KILL_GRACE_PERIOD_MS}.
+   */
+  #killTimer?: ReturnType<typeof setTimeout>;
 
   /**
    * Resolves when this process starts
@@ -176,7 +197,30 @@ export class ScriptChildProcess {
       this.#state = 'stopped';
     });
 
+    this.#child.on('exit', () => {
+      // On teardown we SIGKILL the process group, so the direct child is gone
+      // even if a detached grandchild that escaped the group still holds a stdio
+      // pipe open. Resolve completion on 'exit' rather than waiting for 'close'
+      // (all pipes drained) — otherwise such a grandchild hangs Wireit's
+      // "wait for all services to terminate" forever. Normal (non-killing)
+      // completion still resolves on 'close' below, so its output isn't cut off.
+      if (this.#state === 'killing') {
+        this.#clearKillTimer();
+        this.#completed.resolve({
+          ok: false,
+          error: {script, type: 'failure', reason: 'killed'},
+        });
+        this.#state = 'stopped';
+      }
+    });
+
     this.#child.on('close', (status, signal) => {
+      // The child is gone; cancel any pending SIGKILL escalation.
+      this.#clearKillTimer();
+      // The 'exit' handler above may have already resolved us during teardown.
+      if (this.#state === 'stopped') {
+        return;
+      }
       if (this.#state === 'killing') {
         this.#completed.resolve({
           ok: false,
@@ -277,9 +321,47 @@ export class ScriptChildProcess {
       // process group. Passing the negative of a pid kills all processes in
       // that group (without the negative, only the leader "sh" process would be
       // killed).
-      process.kill(-this.#child.pid, 'SIGINT');
+      const pid = this.#child.pid;
+      let signaled = false;
+      try {
+        process.kill(-pid, 'SIGINT');
+        signaled = true;
+      } catch {
+        // ESRCH: the group already exited, so there is nothing to signal or
+        // escalate — the "close"/"exit" handlers resolve completion. Crucially
+        // this throw must not propagate: teardown kills every service in turn,
+        // and an uncaught ESRCH here would abort the rest, leaving live services
+        // (and Wireit) hanging.
+      }
+      // SIGINT is graceful, but a child that traps or ignores it would block
+      // teardown forever. Escalate to SIGKILL after a grace period so a run
+      // always exits. The timer is cleared in the "close" handler if the child
+      // exits first, and unref'd so it never keeps Wireit alive on its own.
+      if (signaled) {
+        this.#killTimer = setTimeout(() => {
+          if (this.#state === 'killing') {
+            try {
+              process.kill(-pid, 'SIGKILL');
+            } catch {
+              // ESRCH: the group already exited between the timer firing and now.
+            }
+          }
+        }, KILL_GRACE_PERIOD_MS);
+        this.#killTimer.unref();
+      }
     }
     this.#state = 'killing';
+  }
+
+  /**
+   * Cancel a pending SIGINT→SIGKILL escalation. Called once the child closes or
+   * exits, since there is then nothing left to escalate to.
+   */
+  #clearKillTimer(): void {
+    if (this.#killTimer !== undefined) {
+      clearTimeout(this.#killTimer);
+      this.#killTimer = undefined;
+    }
   }
 
   /**

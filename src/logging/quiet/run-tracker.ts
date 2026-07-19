@@ -587,13 +587,10 @@ export class QuietRunLogger implements Disposable {
   #scriptHadOutput(script: ScriptReference): boolean {
     const state = this.#running.get(scriptReferenceToString(script));
     if (!state) {
-      throw new Error(
-        `Internal error: could not find state for failing script. Events delivered out of order?
-        Script with output: ${labelForScript(this.#rootPackage, script)}
-        ${this.#running.size.toLocaleString()} known running scripts: ${inspect(
-          [...this.#running.keys()],
-        )}`,
-      );
+      // Same teardown race as #handleOutput: a script we've stopped tracking has
+      // no buffered output by definition, which is the honest answer here.
+      // Throwing would crash the logger while it's reporting a failure.
+      return false;
     }
     return state.hasBufferedOutput;
   }
@@ -602,13 +599,20 @@ export class QuietRunLogger implements Disposable {
     const key = scriptReferenceToString(event.script);
     const state = this.#running.get(key);
     if (!state) {
-      throw new Error(
-        `Internal error: Got output event for unknown script. Events delivered out of order?
-        Script with output: ${labelForScript(this.#rootPackage, event.script)}
-        ${this.#running.size.toLocaleString()} known running scripts: ${inspect(
-          [...this.#running.keys()],
-        )}`,
-      );
+      // A script we're no longer tracking still had something to say. This is
+      // normal for services during teardown: they outlive the bookkeeping of the
+      // run that started them, so their shutdown output can land after we've
+      // stopped tracking them — especially when a run fails and services are torn
+      // down early. Throwing here would crash the logger and bury the real
+      // failure, so pass the output through to its stream instead: it may be the
+      // very error the user needs to see.
+      using _pause = this.#statusLineWriter.clearUntilDisposed();
+      if (event.stream === 'stdout') {
+        process.stdout.write(event.data);
+      } else {
+        process.stderr.write(event.data);
+      }
+      return noChange;
     }
     if (state.service) {
       // Pause the status line while we print this real quick, but then resume

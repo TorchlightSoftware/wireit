@@ -663,6 +663,89 @@ export class Analyzer {
     Object.assign(placeholder, remainingConfig);
   }
 
+  /**
+   * Parse one edge of the script graph: either a plain string specifier, or an
+   * object with a "script" property plus optional annotations like "cascade".
+   *
+   * Shared by "dependencies" and "sequence" because they take the same entry
+   * syntax — a sequence edge is a dependency that additionally runs in order, so
+   * it gets the same control over whether the edge cascades its fingerprint (see
+   * README "Execution cascade"). `label` names the construct in error messages.
+   */
+  #processDependencyEntry(
+    entry: JsonAstNode,
+    packageJson: PackageJson,
+    label: string,
+  ): Result<{specifier: JsonAstNode<string>; cascade: boolean}, Failure> {
+    const syntaxError = (message: string, node: JsonAstNode): Failure => ({
+      type: 'failure',
+      reason: 'invalid-config-syntax',
+      script: {packageDir: pathlib.dirname(packageJson.jsonFile.path)},
+      diagnostic: {
+        severity: 'error',
+        message,
+        location: {
+          file: packageJson.jsonFile,
+          range: {offset: node.offset, length: node.length},
+        },
+      },
+    });
+
+    if (entry.type === 'string') {
+      const specifierResult = failUnlessNonBlankString(
+        entry,
+        packageJson.jsonFile,
+      );
+      if (!specifierResult.ok) {
+        return specifierResult;
+      }
+      return {ok: true, value: {specifier: specifierResult.value, cascade: true}};
+    }
+
+    if (entry.type !== 'object') {
+      return {
+        ok: false,
+        error: syntaxError(
+          `Expected a string or object, but was ${entry.type}.`,
+          entry,
+        ),
+      };
+    }
+
+    const scriptNode = findNodeAtLocation(entry, ['script']);
+    if (scriptNode === undefined) {
+      return {
+        ok: false,
+        error: syntaxError(`${label} object must set a "script" property.`, entry),
+      };
+    }
+    const specifierResult = failUnlessNonBlankString(
+      scriptNode,
+      packageJson.jsonFile,
+    );
+    if (!specifierResult.ok) {
+      return specifierResult;
+    }
+
+    // Defaults to true, matching wireit's default execution cascade.
+    let cascade = true;
+    const cascadeNode = findNodeAtLocation(entry, ['cascade']);
+    if (cascadeNode !== undefined) {
+      if (cascadeNode.value !== true && cascadeNode.value !== false) {
+        return {
+          ok: false,
+          error: syntaxError(
+            `The "cascade" property must be either true or false.`,
+            cascadeNode,
+          ),
+        };
+      }
+      cascade = cascadeNode.value;
+    }
+
+    return {ok: true, value: {specifier: specifierResult.value, cascade}};
+  }
+
   #processDependencies(
     placeholder: UnvalidatedConfig,
     packageJson: PackageJson,
@@ -693,98 +776,17 @@ export class Analyzer {
     const uniqueDependencies = new Map<string, JsonAstNode>();
     const children = dependenciesAst.children ?? [];
     for (const maybeUnresolved of children) {
-      // A dependency can be either a plain string, or an object with a "script"
-      // property plus optional extra annotations.
-      let specifierResult;
-      let cascade = true; // Default;
-      if (maybeUnresolved.type === 'string') {
-        specifierResult = failUnlessNonBlankString(
-          maybeUnresolved,
-          packageJson.jsonFile,
-        );
-        if (!specifierResult.ok) {
-          encounteredError = true;
-          placeholder.failures.push(specifierResult.error);
-          continue;
-        }
-      } else if (maybeUnresolved.type === 'object') {
-        specifierResult = findNodeAtLocation(maybeUnresolved, ['script']);
-        if (specifierResult === undefined) {
-          encounteredError = true;
-          placeholder.failures.push({
-            type: 'failure',
-            reason: 'invalid-config-syntax',
-            script: {packageDir: pathlib.dirname(packageJson.jsonFile.path)},
-            diagnostic: {
-              severity: 'error',
-              message: `Dependency object must set a "script" property.`,
-              location: {
-                file: packageJson.jsonFile,
-                range: {
-                  offset: maybeUnresolved.offset,
-                  length: maybeUnresolved.length,
-                },
-              },
-            },
-          });
-          continue;
-        }
-        specifierResult = failUnlessNonBlankString(
-          specifierResult,
-          packageJson.jsonFile,
-        );
-        if (!specifierResult.ok) {
-          encounteredError = true;
-          placeholder.failures.push(specifierResult.error);
-          continue;
-        }
-        const cascadeResult = findNodeAtLocation(maybeUnresolved, ['cascade']);
-        if (cascadeResult !== undefined) {
-          if (cascadeResult.value === true || cascadeResult.value === false) {
-            cascade = cascadeResult.value;
-          } else {
-            encounteredError = true;
-            placeholder.failures.push({
-              type: 'failure',
-              reason: 'invalid-config-syntax',
-              script: {packageDir: pathlib.dirname(packageJson.jsonFile.path)},
-              diagnostic: {
-                severity: 'error',
-                message: `The "cascade" property must be either true or false.`,
-                location: {
-                  file: packageJson.jsonFile,
-                  range: {
-                    offset: cascadeResult.offset,
-                    length: cascadeResult.length,
-                  },
-                },
-              },
-            });
-            continue;
-          }
-        }
-      } else {
+      const entry = this.#processDependencyEntry(
+        maybeUnresolved,
+        packageJson,
+        'Dependency',
+      );
+      if (!entry.ok) {
         encounteredError = true;
-        placeholder.failures.push({
-          type: 'failure',
-          reason: 'invalid-config-syntax',
-          script: {packageDir: pathlib.dirname(packageJson.jsonFile.path)},
-          diagnostic: {
-            severity: 'error',
-            message: `Expected a string or object, but was ${maybeUnresolved.type}.`,
-            location: {
-              file: packageJson.jsonFile,
-              range: {
-                offset: maybeUnresolved.offset,
-                length: maybeUnresolved.length,
-              },
-            },
-          },
-        });
+        placeholder.failures.push(entry.error);
         continue;
       }
-
-      const unresolved = specifierResult.value;
+      const {specifier: unresolved, cascade} = entry.value;
       const result = this.#resolveDependency(
         unresolved,
         placeholder,
@@ -936,33 +938,17 @@ export class Analyzer {
     }
     const children = sequenceAst.children ?? [];
     for (const child of children) {
-      if (child.type !== 'string') {
+      const entry = this.#processDependencyEntry(
+        child,
+        packageJson,
+        'Sequence item',
+      );
+      if (!entry.ok) {
         encounteredError = true;
-        placeholder.failures.push({
-          type: 'failure',
-          reason: 'invalid-config-syntax',
-          script: {packageDir: pathlib.dirname(packageJson.jsonFile.path)},
-          diagnostic: {
-            severity: 'error',
-            message: `Sequence items must be strings, but was ${child.type}.`,
-            location: {
-              file: packageJson.jsonFile,
-              range: {
-                offset: child.offset,
-                length: child.length,
-              },
-            },
-          },
-        });
+        placeholder.failures.push(entry.error);
         continue;
       }
-      const specifierResult = failUnlessNonBlankString(child, packageJson.jsonFile);
-      if (!specifierResult.ok) {
-        encounteredError = true;
-        placeholder.failures.push(specifierResult.error);
-        continue;
-      }
-      const unresolved = specifierResult.value;
+      const {specifier: unresolved, cascade} = entry.value;
       const resolveResult = this.#resolveDependency(
         unresolved,
         placeholder,
@@ -978,7 +964,7 @@ export class Analyzer {
         sequence.push({
           specifier: unresolved,
           config: placeHolderInfo.placeholder,
-          cascade: true,
+          cascade,
         });
         this.#ongoingWorkPromises.push(
           (async () => {

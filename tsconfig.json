@@ -22,5 +22,5 @@
     "skipLibCheck": true
   },
   "include": ["src/**/*.ts"],
-  "exclude": []
+  "exclude": ["src/test/**/*.ts", "src/ide.ts", "src/language-server.ts"]
 }

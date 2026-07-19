@@ -1486,4 +1486,63 @@ test(
   }),
 );
 
+test(
+  'a service that ignores SIGINT is still killed after the grace period',
+  rigTest(async ({rig}) => {
+    // The SIGINT→SIGKILL escalation is POSIX-only (Windows already uses a
+    // forceful "taskkill /f"), so there is nothing to prove on Windows.
+    if (IS_WINDOWS) {
+      return;
+    }
+
+    // consumer
+    //    |
+    //    v
+    // service   (traps SIGINT and refuses to exit — models wrangler/workerd)
+
+    const consumer = await rig.newCommand();
+    const service = await rig.newCommand();
+    await rig.writeAtomic({
+      'package.json': {
+        scripts: {
+          consumer: 'wireit',
+          service: 'wireit',
+        },
+        wireit: {
+          consumer: {
+            command: consumer.command,
+            dependencies: ['service'],
+          },
+          service: {
+            command: service.command,
+            service: true,
+          },
+        },
+      },
+    });
+
+    // A short grace period keeps the escalation quick for the test.
+    const wireit = rig.exec('npm run consumer', {
+      env: {WIREIT_SERVICE_KILL_GRACE_MS: '200'},
+    });
+
+    const serviceInv = await service.nextInvocation();
+    const consumerInv = await consumer.nextInvocation();
+
+    // The service intercepts SIGINT and stays alive, so the graceful signal
+    // alone can never stop it.
+    const serviceSigint = serviceInv.interceptSigint();
+
+    // Consumer finishes, so Wireit tears the service down — SIGINT first.
+    consumerInv.exit(0);
+    await serviceSigint; // the graceful signal was delivered and ignored
+
+    // Because the service ignored SIGINT, Wireit escalates to SIGKILL after the
+    // grace period. Without that escalation this await (and the run) would hang
+    // until the test timeout.
+    await serviceInv.closed;
+    assert.equal((await wireit.exit).code, 0);
+  }),
+);
+
 test.run();

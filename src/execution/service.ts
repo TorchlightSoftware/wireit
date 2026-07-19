@@ -355,9 +355,16 @@ export class ServiceScriptExecution extends BaseExecutionWithCommand<ServiceScri
               this._executor.getExecution(consumer).servicesNotNeeded,
           ),
         );
+        // Stop this service when it is no longer needed. A persistent service
+        // (e.g. `npm run dev`) outlives its consumers, so it stops only once the
+        // whole execution is torn down. An ephemeral service stops as soon as
+        // its consumers are done OR the execution is globally aborted — the
+        // latter is essential: without it, a Ctrl-C (or a one-shot run finishing
+        // after a failure) can't stop an ephemeral service, and a crashed
+        // consumer-service that never resolves servicesNotNeeded hangs the run.
         const abort = this._config.isPersistent
           ? Promise.all([this.#state.entireExecutionAborted, allConsumersDone])
-          : allConsumersDone;
+          : Promise.race([this.#state.entireExecutionAborted, allConsumersDone]);
         void abort.then(() => {
           void this.abort();
         });

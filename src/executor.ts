@@ -206,6 +206,15 @@ export class Executor {
         errors.push(result.error);
       }
     }
+    // A one-shot run (not watch, nothing persistent to keep serving) has now
+    // executed the whole graph, so nothing will consume the services again.
+    // Signal them to stop directly instead of relying only on the per-service
+    // "no longer needed" cascade, which stalls if a service:true peer crashed
+    // (its consumers never resolve servicesNotNeeded). Watch mode and
+    // `npm run dev`-style persistent services are left running.
+    if (!this.#isWatchMode && this.#persistentServices.size === 0) {
+      this.#stopServices.resolve();
+    }
     // Wait for all ephemeral services to have terminated (either started and
     // stopped, or never needed to start).
     const ephemeralServiceResults = await Promise.all(
